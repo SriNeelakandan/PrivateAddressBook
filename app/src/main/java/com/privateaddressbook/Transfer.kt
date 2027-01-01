@@ -1,9 +1,14 @@
 package com.privateaddressbook
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
@@ -15,14 +20,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
-private class Preview(val fresh: List<VCard>, val duplicates: Int, val noNumber: Int)
-
 private const val MAX_BYTES = 20 * 1024 * 1024
 
 @Composable
 fun TransferBar(vm: ContactsViewModel) {
     val resolver = LocalContext.current.contentResolver
-    var preview by remember { mutableStateOf<Preview?>(null) }
+    var review by remember { mutableStateOf<Pair<List<VCard>, List<ContactWithPhones>>?>(null) }
+    var csv by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var warn by remember { mutableStateOf(false) }
 
@@ -30,30 +34,31 @@ fun TransferBar(vm: ContactsViewModel) {
         runCatching { block() }.onFailure { message = "Failed: ${it.message}" }
     }
 
+    suspend fun read(uri: Uri, charset: String): String = withContext(Dispatchers.IO) {
+        resolver.openInputStream(uri)!!.use { input ->
+            val out = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                out.write(buffer, 0, count)
+                require(out.size() <= MAX_BYTES) { "File is larger than 20 MB" }
+            }
+            out.toString(charset)
+        }
+    }
+    suspend fun startReview(cards: List<VCard>) {
+        require(cards.any { it.numbers.isNotEmpty() }) { "No contacts with numbers found. Check the file and columns." }
+        review = cards to vm.contacts.first()
+    }
     val open = rememberLauncherForActivityResult(OpenDocument()) { uri ->
+        if (uri != null) run { startReview(parseVcf(read(uri, "ISO-8859-1"))) }
+    }
+    val openCsv = rememberLauncherForActivityResult(OpenDocument()) { uri ->
         if (uri != null) run {
-            val cards = withContext(Dispatchers.IO) {
-                resolver.openInputStream(uri)!!.use { input ->
-                    val out = ByteArrayOutputStream()
-                    val buffer = ByteArray(8192)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        out.write(buffer, 0, read)
-                        require(out.size() <= MAX_BYTES) { "File is larger than 20 MB" }
-                    }
-                    parseVcf(out.toString("ISO-8859-1"))
-                }
-            }
-            require(cards.isNotEmpty()) { "No contacts found. Is this a VCF file?" }
-            val seen = vm.contacts.first().flatMap { it.phones }
-                .map { matchKey(it.phoneNumber) }.toHashSet()
-            val usable = cards.filter { it.numbers.isNotEmpty() }
-            val fresh = usable.filter { card ->
-                val keys = card.numbers.map(::matchKey)
-                keys.none { it in seen }.also { seen.addAll(keys) }
-            }
-            preview = Preview(fresh, usable.size - fresh.size, cards.size - usable.size)
+            val text = read(uri, "UTF-8").removePrefix("\uFEFF")
+            require(text.isNotBlank()) { "The file is empty" }
+            csv = text
         }
     }
     val create = rememberLauncherForActivityResult(CreateDocument("text/x-vcard")) { uri ->
@@ -68,8 +73,9 @@ fun TransferBar(vm: ContactsViewModel) {
         }
     }
 
-    Row {
+    Row(Modifier.horizontalScroll(rememberScrollState())) {
         TextButton(onClick = { open.launch(arrayOf("*/*")) }) { Text("Import VCF") }
+        TextButton(onClick = { openCsv.launch(arrayOf("*/*")) }) { Text("Import CSV") }
         TextButton(onClick = { warn = true }) { Text("Export VCF") }
     }
     if (warn) AlertDialog(onDismissRequest = { warn = false },
@@ -77,28 +83,66 @@ fun TransferBar(vm: ContactsViewModel) {
         text = { Text("Anyone who can open the file can read your contacts.") },
         confirmButton = { TextButton(onClick = { warn = false; create.launch("contacts.vcf") }) { Text("Export") } },
         dismissButton = { TextButton(onClick = { warn = false }) { Text("Cancel") } })
-    preview?.let { p ->
-        AlertDialog(onDismissRequest = { preview = null },
-            title = { Text("Import preview") },
-            text = {
-                Text("New: ${p.fresh.size}\nPossible duplicates (skipped): ${p.duplicates}\n" +
-                    "Without a number (skipped): ${p.noNumber}\n\n" +
-                    p.fresh.take(5).joinToString("\n") { it.name } +
-                    "\n\nOnly names, numbers and this app's relationship field are imported.")
-            },
-            confirmButton = {
-                TextButton(enabled = p.fresh.isNotEmpty(), onClick = {
-                    preview = null
-                    run {
-                        vm.dao.importAll(p.fresh)
-                        message = "Imported ${p.fresh.size} contacts"
-                    }
-                }) { Text("Import") }
-            },
-            dismissButton = { TextButton(onClick = { preview = null }) { Text("Cancel") } })
+    csv?.let { text -> Mapping(text, { csv = null }) { cards -> csv = null; run { startReview(cards) } } }
+    review?.let { (cards, existing) ->
+        Review(cards, existing, { review = null }) { changes ->
+            review = null
+            run {
+                vm.dao.applyImport(changes)
+                message = "Added or updated ${changes.size} contacts"
+            }
+        }
     }
     message?.let {
         AlertDialog(onDismissRequest = { message = null }, text = { Text(it) },
             confirmButton = { TextButton(onClick = { message = null }) { Text("OK") } })
+    }
+}
+
+@Composable
+private fun Mapping(text: String, cancel: () -> Unit, done: (List<VCard>) -> Unit) {
+    var delimiter by remember { mutableStateOf(guessDelimiter(text)) }
+    var header by remember { mutableStateOf(true) }
+    val rows = remember(delimiter) { runCatching { parseCsv(text, delimiter) }.getOrDefault(emptyList()) }
+    val first = rows.firstOrNull() ?: emptyList()
+    val width = rows.maxOfOrNull { it.size } ?: 0
+    val roles = remember(delimiter) {
+        mutableStateListOf<Int>().apply {
+            repeat(width) { i ->
+                val h = first.getOrElse(i) { "" }.lowercase()
+                add(when {
+                    listOf("type", "label", "phonetic", "nick", "file", "organi").any { it in h } -> 0
+                    listOf("phone", "mobile", "number", "tel").any { it in h } -> 2
+                    "relation" in h -> 3
+                    "name" in h -> 1
+                    else -> 0
+                })
+            }
+        }
+    }
+    FullScreen(cancel) {
+        Text("Match the columns", style = MaterialTheme.typography.headlineSmall)
+        Row {
+            TextButton(onClick = {
+                val all = listOf(',', ';', '\t', '|')
+                delimiter = all[(all.indexOf(delimiter) + 1) % all.size]
+            }) { Text("Delimiter: " + if (delimiter == '\t') "Tab" else delimiter.toString()) }
+            TextButton(onClick = { header = !header }) { Text(if (header) "Header row: yes" else "Header row: no") }
+        }
+        if (rows.isEmpty()) Text("Cannot read the file with this delimiter.")
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            roles.forEachIndexed { i, role ->
+                val sample = rows.getOrNull(if (header) 1 else 0)?.getOrNull(i) ?: ""
+                Text((if (header) first.getOrElse(i) { "" } else "Column ${i + 1}") + ": " + sample)
+                OutlinedButton(onClick = { roles[i] = (role + 1) % 4 }) {
+                    Text(listOf("Ignore", "Name", "Phone", "Relationship")[role])
+                }
+            }
+        }
+        Text("Ignored columns are not imported.")
+        Row {
+            TextButton(onClick = cancel) { Text("Cancel") }
+            Button(enabled = 2 in roles, onClick = { done(csvCards(rows.drop(if (header) 1 else 0), roles)) }) { Text("Preview") }
+        }
     }
 }

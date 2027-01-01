@@ -12,6 +12,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -30,6 +31,7 @@ class ContactsViewModel(app: Application) : AndroidViewModel(app) {
     val dao = openDatabase(app).contacts()
     val contacts = dao.observeAll()
     fun save(c: Contact, numbers: List<String>) = viewModelScope.launch { dao.save(c, numbers) }
+    fun star(c: Contact) = viewModelScope.launch { dao.update(c.copy(isFavourite = !c.isFavourite)) }
     fun delete(c: Contact) = viewModelScope.launch { dao.delete(c) }
 }
 
@@ -38,55 +40,82 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
-                Home(viewModel())
+            val prefs = remember { getSharedPreferences("settings", MODE_PRIVATE) }
+            var theme by remember { mutableStateOf(prefs.getInt("theme", 0)) }
+            RetroTheme(theme) {
+                Home(viewModel(), theme) { theme = it; prefs.edit().putInt("theme", it).apply() }
             }
         }
     }
 }
 
 @Composable
-fun Home(vm: ContactsViewModel) {
+fun Home(vm: ContactsViewModel, theme: Int, onTheme: (Int) -> Unit) {
     val flow = remember { vm.contacts }
     val all by flow.collectAsState(emptyList())
     var query by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf<ContactWithPhones?>(null) }
     var calling by remember { mutableStateOf<ContactWithPhones?>(null) }
+    var tab by remember { mutableStateOf(0) }
+    var filter by remember { mutableStateOf(0) }
+    var descending by remember { mutableStateOf(false) }
+    var viewing by remember { mutableStateOf<Long?>(null) }
     val context = LocalContext.current
     fun dial(n: String) {
         runCatching { context.startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", n, null))) }
     }
-    val shown = all.filter { c ->
+    val found = all.filter { c ->
         c.contact.name.contains(query.trim(), true) || c.phones.any {
             normalize(query).isNotEmpty() && it.normalizedPhoneNumber.contains(normalize(query))
         }
-    }.sortedBy { it.contact.name.lowercase() }
+    }
+    val shown = arrange(found, filter, descending)
 
-    Scaffold(floatingActionButton = {
-        ExtendedFloatingActionButton(onClick = {
+    Scaffold(bottomBar = {
+        Row(Modifier.fillMaxWidth().navigationBarsPadding(), horizontalArrangement = Arrangement.SpaceEvenly) {
+            TextButton(onClick = { tab = 0 }) { Text("CONTACTS") }
+            TextButton(onClick = { tab = 1 }) { Text("DIAL PAD") }
+            TextButton(onClick = { tab = 2 }) { Text("SETTINGS") }
+        }
+    }, floatingActionButton = {
+        if (tab == 0) ExtendedFloatingActionButton(onClick = {
             editing = ContactWithPhones(Contact(name = ""), emptyList())
         }) { Text("ADD CONTACT") }
     }) { pad ->
         Column(Modifier.padding(pad).padding(16.dp)) {
-            Text("ADDRESS BOOK", style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
-            TransferBar(vm)
+            Masthead()
+            if (tab == 1) DialPad(all, ::dial) { n ->
+                editing = ContactWithPhones(Contact(name = ""),
+                    listOf(ContactPhoneNumber(contactId = 0, phoneNumber = n, normalizedPhoneNumber = n)))
+            } else if (tab == 2) {
+                Settings(vm, all, theme, onTheme)
+            } else {
+            FilterBar(filter, descending, { filter = it }, { descending = !descending })
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("Search contacts") }, singleLine = true)
             LazyColumn {
-                items(shown, key = { it.contact.contactId }) { c ->
+                itemsIndexed(shown, key = { _, c -> c.contact.contactId }) { i, c ->
+                    Column {
+                    if (filter < 2 && (i == 0 || initial(shown[i - 1]) != initial(c))) LetterHeader(initial(c))
                     ListItem(
                         headlineContent = { Text(c.contact.name, fontFamily = FontFamily.Serif) },
                         supportingContent = { Text(c.contact.relationship) },
-                        trailingContent = {
+                        trailingContent = { Row {
+                            TextButton(onClick = { vm.star(c.contact) }) { Text(if (c.contact.isFavourite) "★" else "☆") }
                             TextButton(onClick = {
                                 if (c.phones.size == 1) dial(c.phones[0].phoneNumber) else calling = c
                             }) { Text("Call") }
-                        },
-                        modifier = Modifier.clickable { editing = c }
+                        } },
+                        modifier = Modifier.clickable { viewing = c.contact.contactId }
                     )
                     HorizontalDivider()
+                    }
                 }
             }
+            }
         }
+    }
+    all.find { it.contact.contactId == viewing }?.let { c ->
+        Details(c, { viewing = null }, { editing = c }, { vm.star(c.contact) }, ::dial)
     }
     calling?.let { c ->
         AlertDialog(onDismissRequest = { calling = null },
@@ -118,7 +147,7 @@ fun Editor(e: ContactWithPhones, vm: ContactsViewModel, close: () -> Unit) {
                     if (numbers.size > 1) TextButton(onClick = { numbers.removeAt(i) }) { Text("Remove number") }
                 }
                 TextButton(onClick = { numbers.add("") }) { Text("Add Another Number") }
-                OutlinedTextField(relation, { relation = it }, label = { Text("Relationship (optional)") })
+                RelationshipPicker(relation) { relation = it }
                 if (e.contact.contactId != 0L) TextButton(onClick = {
                     if (confirm) { vm.delete(e.contact); close() } else confirm = true
                 }) { Text(if (confirm) "Tap again to delete" else "Delete") }

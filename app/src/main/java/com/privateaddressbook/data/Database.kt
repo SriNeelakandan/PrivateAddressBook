@@ -45,8 +45,8 @@ abstract class ContactDao {
     abstract suspend fun deletePhones(id: Long)
 
     @Transaction
-    open suspend fun importAll(cards: List<VCard>) {
-        cards.forEach { save(Contact(name = it.name, relationship = it.relationship), it.numbers) }
+    open suspend fun applyImport(changes: List<Pair<Contact, List<String>>>) {
+        changes.forEach { save(it.first, it.second) }
     }
 
     @Transaction
