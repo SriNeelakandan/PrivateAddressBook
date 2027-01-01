@@ -45,6 +45,11 @@ abstract class ContactDao {
     abstract suspend fun deletePhones(id: Long)
 
     @Transaction
+    open suspend fun importAll(cards: List<VCard>) {
+        cards.forEach { save(Contact(name = it.name, relationship = it.relationship), it.numbers) }
+    }
+
+    @Transaction
     open suspend fun save(c: Contact, numbers: List<String>) {
         val id = if (c.contactId == 0L) insert(c) else c.contactId.also { update(c) }
         deletePhones(id)

@@ -27,7 +27,7 @@ import com.privateaddressbook.data.*
 import kotlinx.coroutines.launch
 
 class ContactsViewModel(app: Application) : AndroidViewModel(app) {
-    private val dao = openDatabase(app).contacts()
+    val dao = openDatabase(app).contacts()
     val contacts = dao.observeAll()
     fun save(c: Contact, numbers: List<String>) = viewModelScope.launch { dao.save(c, numbers) }
     fun delete(c: Contact) = viewModelScope.launch { dao.delete(c) }
@@ -69,6 +69,7 @@ fun Home(vm: ContactsViewModel) {
     }) { pad ->
         Column(Modifier.padding(pad).padding(16.dp)) {
             Text("ADDRESS BOOK", style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
+            TransferBar(vm)
             OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), label = { Text("Search contacts") }, singleLine = true)
             LazyColumn {
                 items(shown, key = { it.contact.contactId }) { c ->
